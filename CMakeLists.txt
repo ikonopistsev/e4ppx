@@ -26,16 +26,9 @@ if (NOT TARGET E4PP::e4pp AND NOT TARGET e4pp)
 endif()
 
 if (TARGET E4PP::e4pp)
-    get_target_property(E4PPX_E4PP_ALIASED_TARGET E4PP::e4pp ALIASED_TARGET)
-    if (E4PPX_E4PP_ALIASED_TARGET)
-        target_include_directories(e4ppx INTERFACE
-            $<BUILD_INTERFACE:${E4PPX_E4PP_INCLUDE_DIR}>)
-    else()
-        target_link_libraries(e4ppx INTERFACE E4PP::e4pp)
-    endif()
+    set(E4PPX_E4PP_TARGET E4PP::e4pp)
 elseif (TARGET e4pp)
-    target_include_directories(e4ppx INTERFACE
-        $<BUILD_INTERFACE:${E4PPX_E4PP_INCLUDE_DIR}>)
+    set(E4PPX_E4PP_TARGET e4pp)
 elseif (EXISTS "${E4PPX_E4PP_INCLUDE_DIR}/e4pp/e4pp.hpp")
     target_include_directories(e4ppx INTERFACE
         $<BUILD_INTERFACE:${E4PPX_E4PP_INCLUDE_DIR}>)
@@ -43,6 +36,13 @@ else()
     message(WARNING
         "e4ppx headers include e4pp; add E4PP::e4pp or set "
         "E4PPX_E4PP_INCLUDE_DIR")
+endif()
+
+if (E4PPX_E4PP_TARGET)
+    # Installed config re-adds E4PP::e4pp via find_dependency();
+    # keep local build-tree e4pp out of e4ppxTargets export.
+    target_link_libraries(e4ppx INTERFACE
+        "$<BUILD_INTERFACE:${E4PPX_E4PP_TARGET}>")
 endif()
 
 if (CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR OR PULSEMOU_WITH_BUNDLED_E4PPX)
