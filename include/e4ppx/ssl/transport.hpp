@@ -1,6 +1,7 @@
 #pragma once
 
 #include "e4pp/bev.hpp"
+#include "e4ppx/ssl/session.hpp"
 #include <event2/bufferevent_ssl.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
@@ -65,14 +66,7 @@ struct ssl_transport
     {
         assert(h && dns && hostname);
 
-        auto ssl_ptr = bufferevent_openssl_get_ssl(h);
-        if (ssl_ptr)
-        {
-            // Set expected hostname for certificate verification
-            SSL_set1_host(ssl_ptr, hostname);
-            // Set SNI hostname for SSL handshake
-            SSL_set_tlsext_host_name(ssl_ptr, hostname);
-        }
+        set_peer_identity(bufferevent_openssl_get_ssl(h), hostname);
 
         e4pp::detail::check_result(
             "bufferevent_socket_connect_hostname",

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "e4pp/bev.hpp"
+#include "e4ppx/ssl/transport.hpp"
 #include <event2/bufferevent_ssl.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
@@ -70,8 +70,7 @@ public:
 
     // Constructor from raw handle (takes ownership)
     explicit bev(e4pp::bufferevent_ptr ptr) noexcept
-        : e4pp::bev{ptr}
-    {   }
+        { attach(ptr); }
 
     // Constructor from SSL* and queue (takes ownership of SSL*)
     explicit bev(SSL* ssl, queue_handle_type queue, 
@@ -90,40 +89,17 @@ public:
         return assert_ssl();
     }
 
-    // Override shutdown to properly close SSL session
-    void shutdown() noexcept override
+    void shutdown() noexcept
     {
-        auto ssl_ptr = assert_ssl();
-        
-        // If the underlying socket is closed or in error state,
-        // set SSL_RECEIVED_SHUTDOWN to avoid waiting for close_notify
-        // that will never come
-        evutil_socket_t fd = get_fd();
-        if (fd == -1) {
-            // Socket is already closed - set flag to avoid blocking
-            SSL_set_shutdown(ssl_ptr, SSL_RECEIVED_SHUTDOWN);
-        }
-        
-        // Perform SSL shutdown handshake
-        // We don't check return value as we're shutting down anyway
-        SSL_shutdown(ssl_ptr);
-        
-        // Note: SSL* will be freed by bufferevent_free automatically
-        // when bufferevent was created with BEV_OPT_CLOSE_ON_FREE
+        ssl_transport{}.shutdown(handle());
     }
 
-    // Override connect to set SNI hostname before connecting
     void connect(e4pp::dns_handle_type dns, int af,
-        const std::string& hostname, int port) override
+        const std::string& hostname, int port)
     {
-        assert(dns);
-        // Set expected hostname for certificate verification
-        SSL_set1_host(assert_ssl(), hostname.c_str());
-        // Set SNI hostname for SSL handshake
-        SSL_set_tlsext_host_name(assert_ssl(), hostname.c_str());
-        
-        // Call base implementation (buffer_event_base::connect)
-        bev::connect(dns, af, hostname, port);
+        if (hostname.find('\0') != hostname.npos)
+            throw std::invalid_argument("Invalid TLS peer name");
+        ssl_transport{}.connect(assert_handle(), dns, af, hostname.c_str(), port);
     }
 
     // SSL-specific methods

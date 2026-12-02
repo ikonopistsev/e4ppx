@@ -1,0 +1,320 @@
+#include "ws_loopback_peer.hpp"
+#include "../src/ws_resolver.hpp"
+#include <e4ppx/http/ws/client.hpp>
+#include <event2/dns.h>
+#include <chrono>
+#include <cstdio>
+#include <thread>
+
+using namespace std::chrono_literals;
+namespace ws = e4ppx::http::ws;
+
+namespace ws_test {
+
+void free_dns(evdns_base* dns) { evdns_base_free(dns, 0); }
+
+struct observations {
+    int opened{}, ticks{}, closed{};
+    bool exchange{};
+    std::string error, reason;
+    std::string_view expected_text{"tick"};
+};
+
+class suite {
+    pki certs_;
+    handle<event_base, event_base_free> base_{event_base_new()};
+    handle<evdns_base, free_dns> dns_{evdns_base_new(base_.get(), 0)};
+    observations seen_;
+    ws::client client_;
+
+    void drain() {
+        require(event_base_loop(base_.get(), EVLOOP_NONBLOCK) >= 0, "dispatch local events");
+    }
+
+    template<class Predicate>
+    void wait(loopback_peer& peer, Predicate done, std::chrono::milliseconds timeout = 3s) {
+        const auto limit = std::chrono::steady_clock::now() + timeout;
+        do {
+            drain();
+            if (!peer.failure.empty()) throw std::runtime_error(peer.failure);
+            if (!seen_.error.empty()) throw std::runtime_error(seen_.error);
+            if (done()) return;
+            std::this_thread::sleep_for(1ms);
+        } while (std::chrono::steady_clock::now() < limit);
+        throw std::runtime_error("loopback event deadline expired");
+    }
+
+    void quiet() {
+        const auto until = std::chrono::steady_clock::now() + 30ms;
+        do {
+            drain();
+            std::this_thread::sleep_for(1ms);
+        } while (std::chrono::steady_clock::now() < until);
+    }
+
+    e4ppx::openssl::client_options options(bool identity = false) const {
+        e4ppx::openssl::client_options result;
+        result.ca_file = certs_.dir.file("ca.pem");
+        if (identity) {
+            result.cert_file = certs_.dir.file("client-chain.pem");
+            result.key_file = certs_.dir.file("client-key.pem");
+        }
+        return result;
+    }
+
+    std::string url(const loopback_peer& peer, wire mode, const char* host = "127.0.0.1",
+                    const char* path = "/q?book=one") const {
+        return std::string{mode == wire::plain ? "ws://" : "wss://"} + host + ":" +
+               std::to_string(peer.port) + path;
+    }
+
+    void begin(const char* name, bool exchange = false) {
+        std::fprintf(stderr, "  %s\n", name);
+        client_.reset();
+        seen_ = {};
+        seen_.exchange = exchange;
+    }
+
+    void success(const char* name, wire mode, const char* host, bool root_path = false,
+                 response reply = response::upgrade) {
+        begin(name, true);
+        const bool compressed = reply == response::compressed_upgrade;
+        if (compressed) seen_.expected_text = "Hello";
+        loopback_peer peer{base_.get(), certs_, mode, reply};
+        client_.open(url(peer, mode, host, root_path ? "" : "/q?book=one"), "quotes.v1",
+                     mode == wire::plain ? e4ppx::openssl::client_options{} : options(mode == wire::mutual_tls), compressed);
+        wait(peer, [&] { return seen_.closed != 0; }, 8s);
+        quiet();
+        if (!seen_.opened && seen_.closed) throw std::runtime_error("client closed before upgrade: " + seen_.reason);
+        require(seen_.opened == 1 && seen_.ticks == 1 && seen_.closed == 1 &&
+                peer.connections == 1 && peer.requests == 1 && peer.texts == 1 && peer.received == "hello" &&
+                peer.closes == 1, "full handshake, application messages or close handshake failed");
+        require(peer.first_line == (root_path ? "GET / HTTP/1.1" : "GET /q?book=one HTTP/1.1"), "request target");
+        require(peer.host_header == std::string(host) + ":" + std::to_string(peer.port), "Host and port");
+        require(peer.client_authenticated == (mode == wire::mutual_tls), "server verification of client identity");
+        if (mode != wire::plain) {
+            const char* sni = std::string_view(host) == "127.0.0.1" ? "" : host;
+            require(peer.sni == sni, "DNS/IP SNI behavior");
+            wait(peer, [&] { return peer.transport_closed; });
+            require(peer.received_close_notify, "server saw a truncated TLS close after a normal WS close");
+        }
+    }
+
+    void resolver_lifetime() {
+        begin("DNS order, synchronous hosts result and deferred cancellation");
+        using resolver = ws::detail::resolver;
+        struct answer {
+            resolver::addresses entries;
+            int calls{}, status{};
+        } canceled, hosts;
+        auto record = [](int status, resolver::addresses entries, void* arg) noexcept {
+            auto& out = *static_cast<answer*>(arg);
+            ++out.calls;
+            out.status = status;
+            out.entries = std::move(entries);
+        };
+        {
+            resolver lookup;
+            // This base has no nameservers. Unknown names stay pending until cancelled.
+            lookup.start(dns_.get(), "pending-one.test", 443, record, &canceled);
+            require(canceled.calls == 0, "expected pending DNS request");
+            lookup.start(dns_.get(), "fallback.test", 443, record, &hosts);
+            require(hosts.calls == 1 && hosts.status == 0, "hosts result should complete inline");
+            lookup.start(dns_.get(), "pending-two.test", 443, record, &canceled);
+        }
+        drain();
+        require(canceled.calls == 0, "callback after DNS replacement or destruction");
+        auto* entry = hosts.entries.get();
+        for (auto ip : {INADDR_LOOPBACK + 1U, INADDR_LOOPBACK + 0U}) {
+            require(entry && entry->ai_family == AF_INET, "missing DNS address");
+            auto* addr = reinterpret_cast<const sockaddr_in*>(entry->ai_addr);
+            require(ntohl(addr->sin_addr.s_addr) == ip && ntohs(addr->sin_port) == 443,
+                    "DNS address order or port");
+            entry = entry->ai_next;
+        }
+        require(!entry, "unexpected DNS addresses");
+
+        auto self = std::make_unique<resolver>();
+        self->start(dns_.get(), "127.0.0.1", 443, [](int, resolver::addresses, void* arg) noexcept {
+            static_cast<std::unique_ptr<resolver>*>(arg)->reset();
+        }, &self);
+        require(!self, "inline DNS callback did not release its owner");
+    }
+
+    void cancel_from_callback(const char* name, bool on_open, bool destroy) {
+        begin(name);
+        loopback_peer peer{base_.get(), certs_, wire::tls, response::upgrade};
+        std::unique_ptr<ws::client> stream;
+        auto cancel = [&] {
+            if (destroy) stream.reset();
+            else stream->reset();
+        };
+        stream = std::make_unique<ws::client>(base_.get(), dns_.get(), ws::callbacks{
+            [&] { ++seen_.opened; if (on_open) cancel(); },
+            [&](std::string_view) { ++seen_.ticks; if (!on_open) cancel(); },
+            [&](std::string_view) { ++seen_.closed; }});
+        stream->open(url(peer, wire::tls), "quotes.v1", options());
+        wait(peer, [&] { return peer.transport_closed; });
+        quiet();
+        require(seen_.opened == 1 && seen_.ticks == (on_open ? 0 : 1) && seen_.closed == 0,
+                "unexpected callback during or after cancellation");
+    }
+
+    void reopen_from_closed() {
+        begin("replace connection inside closed callback");
+        loopback_peer first{base_.get(), certs_, wire::tls, response::reject_status};
+        loopback_peer second{base_.get(), certs_, wire::mutual_tls, response::upgrade};
+        std::unique_ptr<ws::client> stream;
+        stream = std::make_unique<ws::client>(base_.get(), dns_.get(), ws::callbacks{
+            [&] { ++seen_.opened; },
+            [&](std::string_view text) {
+                ++seen_.ticks;
+                if (text != "tick" || stream->close() != 0) seen_.error = "close of replacement failed";
+            },
+            [&](std::string_view) {
+                if (++seen_.closed == 1) stream->open(url(second, wire::mutual_tls), "quotes.v1", options(true));
+            }});
+        stream->open(url(first, wire::tls), "quotes.v1", options());
+        wait(second, [&] { return seen_.closed == 2; });
+        quiet();
+        require(first.failure.empty() && first.requests == 1 && second.client_authenticated &&
+                second.requests == 1 && second.closes == 1 && seen_.opened == 1 && seen_.ticks == 1,
+                "replacement connection lost or duplicate callback");
+    }
+
+    void reject_tls_before_fallback() {
+        begin("certificate mismatch stops address failover");
+        loopback_peer first{base_.get(), certs_, wire::tls, response::upgrade, true, INADDR_LOOPBACK + 1U};
+        loopback_peer second{base_.get(), certs_, wire::tls, response::upgrade, false, INADDR_LOOPBACK, first.port};
+        client_.open(url(first, wire::tls, "fallback.test"), "quotes.v1", options());
+        wait(first, [&] { return seen_.closed || seen_.opened; });
+        quiet();
+        require(seen_.closed == 1 && seen_.opened == 0 && !seen_.reason.empty() &&
+                first.connections == 1 && first.requests == 0 && second.connections == 0,
+                "TLS authentication failure silently tried another address");
+    }
+
+    void reject(const char* name, wire mode, e4ppx::openssl::client_options config,
+                response reply, bool wrong_name, int connections, int requests) {
+        begin(name);
+        loopback_peer peer{base_.get(), certs_, mode, reply, wrong_name};
+        bool rejected = false;
+        try {
+            client_.open(url(peer, mode, mode == wire::plain ? "127.0.0.1" : "localhost"), "quotes.v1", config);
+        } catch (const std::exception& e) {
+            rejected = true;
+            seen_.reason = e.what();
+        }
+        wait(peer, [&] { return rejected || seen_.closed != 0 || seen_.opened != 0; });
+        quiet();
+        require(!seen_.reason.empty(), "missing failure diagnosis");
+        require(seen_.opened == 0 && seen_.ticks == 0 && seen_.closed <= 1, "unexpected WS callback on rejection");
+        require(peer.connections == connections && peer.requests == requests && peer.texts == 0,
+                "connection reached an unexpected protocol stage");
+    }
+
+public:
+    suite() : client_(base_.get(), dns_.get(), ws::callbacks{
+        [this] {
+            ++seen_.opened;
+            if (seen_.exchange && client_.send_text("hello") != 0) seen_.error = "write from opened callback failed";
+        },
+        [this](std::string_view text) {
+            ++seen_.ticks;
+            if (text != seen_.expected_text) seen_.error = "unexpected first WS text";
+            if (seen_.exchange && client_.close() != 0) seen_.error = "close from message callback failed";
+        },
+        [this](std::string_view reason) {
+            ++seen_.closed;
+            seen_.reason.assign(reason);
+        }}) {
+        require(base_ && dns_, "create local event loop and resolver");
+        require(evdns_base_load_hosts(dns_.get(), certs_.dir.file("hosts").c_str()) == 0,
+                "load loopback-only names");
+    }
+
+    void run() {
+        resolver_lifetime();
+        success("plain WS without trailing slash", wire::plain, "127.0.0.1", true);
+        success("WSS with trusted server and DNS SNI", wire::tls, "localhost");
+        success("WSS with server IP SAN", wire::tls, "127.0.0.1");
+        success("mTLS with client intermediate chain", wire::mutual_tls, "localhost");
+#ifdef E4PPX_HAS_DEFLATE
+        success("permessage-deflate over mutual TLS", wire::mutual_tls, "localhost", false, response::compressed_upgrade);
+#endif
+
+        auto untrusted = options();
+        untrusted.ca_file = certs_.dir.file("other-ca.pem");
+        reject("untrusted CA", wire::tls, untrusted, response::upgrade, false, 1, 0);
+        reject("default trust store rejects private test CA", wire::tls, {}, response::upgrade, false, 1, 0);
+        reject("server name mismatch", wire::tls, options(), response::upgrade, true, 1, 0);
+        reject("server requires absent client identity", wire::mutual_tls, options(), response::upgrade, false, 1, 0);
+
+        auto partial = options(true);
+        partial.key_file.clear();
+        reject("client certificate without key", wire::tls, partial, response::upgrade, false, 0, 0);
+        partial = options(true);
+        partial.cert_file.clear();
+        reject("client key without certificate", wire::tls, partial, response::upgrade, false, 0, 0);
+        auto missing_file = options();
+        missing_file.ca_file = certs_.dir.file("missing-ca.pem");
+        reject("missing custom CA file", wire::tls, missing_file, response::upgrade, false, 0, 0);
+        auto mismatch = options(true);
+        mismatch.key_file = certs_.dir.file("other-key.pem");
+        reject("mismatched identity", wire::mutual_tls, mismatch, response::upgrade, false, 0, 0);
+        reject("TLS identity configured for plaintext", wire::plain, options(true), response::upgrade, false, 0, 0);
+
+        for (auto reply : {response::reject_status, response::wrong_accept, response::no_upgrade,
+                           response::no_connection, response::wrong_protocol, response::unsolicited_extension})
+            reject("invalid HTTP upgrade", wire::plain, {}, reply, false, 1, 1);
+
+        begin("bounded close when peer does not acknowledge the close", true);
+        {
+            loopback_peer peer{base_.get(), certs_, wire::tls, response::withhold_close};
+            client_.open(url(peer, wire::tls), "quotes.v1", options());
+            wait(peer, [&] { return peer.closes == 1; });
+            wait(peer, [&] { return seen_.closed != 0; }, 6s);
+            require(seen_.opened == 1 && seen_.closed == 1 && seen_.reason.find("timed out") != std::string::npos,
+                    "missing close timeout");
+        }
+        begin("stop during HTTP upgrade");
+        {
+            loopback_peer peer{base_.get(), certs_, wire::tls, response::stay_in_http};
+            client_.open(url(peer, wire::tls), "quotes.v1", options());
+            wait(peer, [&] { return peer.requests == 1; });
+            const auto start = std::chrono::steady_clock::now();
+            client_.reset();
+            require(std::chrono::steady_clock::now() - start < 1s, "stopping waited for the peer");
+            quiet();
+            require(seen_.opened == 0 && seen_.ticks == 0 && seen_.closed == 0, "callback after cancelling upgrade");
+        }
+        success("reuse same client after cancellation", wire::mutual_tls, "localhost");
+        cancel_from_callback("reset during opened", true, false);
+        cancel_from_callback("destroy sole client during opened", true, true);
+        cancel_from_callback("reset during text", false, false);
+        cancel_from_callback("destroy sole client during text", false, true);
+        reopen_from_closed();
+        reject_tls_before_fallback();
+        success("mTLS on the second resolved address", wire::mutual_tls, "fallback.test");
+    }
+};
+
+} // namespace ws_test
+
+int main() {
+#ifdef _WIN32
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 1;
+#endif
+    int result = 0;
+    try {
+        ws_test::suite{}.run();
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "WS loopback test failed: %s\n", e.what());
+        result = 1;
+    }
+#ifdef _WIN32
+    WSACleanup();
+#endif
+    return result;
+}
