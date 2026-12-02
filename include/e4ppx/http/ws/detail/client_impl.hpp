@@ -10,7 +10,7 @@
 #include "ws_deflate.hpp"
 #endif
 #include <event2/bufferevent_ssl.h>
-#include <event2/dns.h>
+#include <event2/util.h>
 #include <algorithm>
 #include <chrono>
 #include <optional>
@@ -223,7 +223,7 @@ struct client<Receiver>::connection final {
           catch (...) { self->finish("WebSocket transport callback failed"); }
     }
 
-    void prepare(event_base* base, const openssl::client_options& options) {
+    void prepare(e4pp::queue_handle_type queue, const openssl::client_options& options) {
         auto key = challenge.create_key();
         request = "GET " + remote.target + " HTTP/1.1\r\nHost: " + remote.authority +
             "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
@@ -237,12 +237,12 @@ struct client<Receiver>::connection final {
             openssl::session ssl(ctx.handle());
             ssl.set_hostname(remote.host);
             // libevent owns the SSL even if construction fails with CLOSE_ON_FREE.
-            stream = openssl::bev::create(ssl.release(), base, -1, BUFFEREVENT_SSL_CONNECTING,
+            stream = openssl::bev::create(ssl.release(), queue, -1, BUFFEREVENT_SSL_CONNECTING,
                 e4pp::bev_close_on_free | e4pp::bev_defer_callbacks);
         } else if (!options.empty()) {
             throw std::invalid_argument("TLS files require a wss:// server URL");
         }
-        timer.reset(evtimer_new(base, deadline, this));
+        timer.reset(evtimer_new(queue, deadline, this));
         connect_deadline = std::chrono::steady_clock::now() + detail::connect_timeout;
         const auto timeout = e4pp::make_timeval(detail::connect_timeout);
         if (!timer || evtimer_add(timer.get(), &timeout) < 0)
@@ -411,10 +411,10 @@ struct client<Receiver>::connection final {
 };
 
 template<class Receiver>
-client<Receiver>::client(event_base* base, evdns_base* dns, Receiver receiver)
-    : base_(base), dns_(dns), receiver_(std::forward<Receiver>(receiver)) {
+client<Receiver>::client(e4pp::queue_handle_type queue, e4pp::dns_handle_type dns, Receiver receiver)
+    : queue_(queue), dns_(dns), receiver_(std::forward<Receiver>(receiver)) {
     static_assert(std::is_copy_constructible_v<Receiver>, "Pass a noncopyable receiver by lvalue reference");
-    if (!base_ || !dns_) throw std::invalid_argument("WebSocket client requires an event loop and resolver");
+    if (!queue_ || !dns_) throw std::invalid_argument("WebSocket client requires an event loop and resolver");
 }
 template<class Receiver>
 client<Receiver>::~client() { reset(); }
@@ -433,7 +433,7 @@ void client<Receiver>::open(std::string_view url, std::string_view protocol, con
 #else
     (void)permessage_deflate;
 #endif
-    next->prepare(base_, options);
+    next->prepare(queue_, options);
     reset();
     active_ = std::move(next);
     auto* conn = active_.get();

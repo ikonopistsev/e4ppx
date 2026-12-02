@@ -1,5 +1,6 @@
 #pragma once
 
+#include "e4pp/dns.hpp"
 #include <event2/dns.h>
 #include <cstdint>
 #include <memory>
@@ -44,7 +45,7 @@ public:
     ~resolver() { reset(); }
 
     // Call on the DNS event loop. IP literals, hosts and cache hits complete inline.
-    void start(evdns_base* dns, const char* host, std::uint16_t port, callback done, void* arg) {
+    void start(e4pp::dns_handle_type dns, const char* host, std::uint16_t port, callback done, void* arg) {
         const auto service = std::to_string(port);
         evutil_addrinfo hints{};
         hints.ai_family = AF_UNSPEC;
