@@ -143,6 +143,8 @@ struct client<Receiver>::connection final {
     endpoint remote;
     std::string protocol;
     Receiver receiver;
+    openssl::session_cache* sessions;
+    std::chrono::steady_clock::time_point tls_connected{};
     detail::resolver lookup;
     detail::resolver::addresses addresses;
     const evutil_addrinfo* next_address{};
@@ -162,8 +164,8 @@ struct client<Receiver>::connection final {
     std::string request;
     std::size_t consumed_headers{};
 
-    connection(endpoint remote, std::string_view protocol, Receiver& source)
-        : remote(std::move(remote)), protocol(protocol), receiver(source) {}
+    connection(endpoint remote, std::string_view protocol, Receiver& source, openssl::session_cache* cache)
+        : remote(std::move(remote)), protocol(protocol), receiver(source), sessions(cache) {}
 
     ~connection() { cancel(); }
 
@@ -216,6 +218,7 @@ struct client<Receiver>::connection final {
                     auto* ssl = bufferevent_openssl_get_ssl(bev);
                     if (!ssl || !SSL_is_init_finished(ssl) || SSL_get_verify_result(ssl) != X509_V_OK)
                         throw std::runtime_error("TLS peer verification failed");
+                    if (self->sessions) self->tls_connected = std::chrono::steady_clock::now();
                 }
                 self->stream.write(self->request);
             }
@@ -308,6 +311,7 @@ struct client<Receiver>::connection final {
         if (remote.tls) {
             // Transfer the connected socket to the preconfigured TLS session.
             // Certificate and handshake failures terminate this connection.
+            if (sessions) sessions->offer(bufferevent_openssl_get_ssl(stream), remote.host, remote.port);
             tcp.disable(EV_READ | EV_WRITE);
             const auto fd = tcp.get_fd();
             tcp.set(-1);
@@ -380,7 +384,11 @@ struct client<Receiver>::connection final {
         auto* ssl = bufferevent_openssl_get_ssl(bev);
         ERR_clear_error();
         const int result = SSL_shutdown(ssl);
-        if (result >= 0) { finish(close_reason); return; } // our alert was sent
+        if (result >= 0) { // our alert was sent
+            if (sessions) sessions->remember(ssl, remote.host, remote.port, tls_connected);
+            finish(close_reason);
+            return;
+        }
         const int error = SSL_get_error(ssl, result);
         if (error != SSL_ERROR_WANT_WRITE && error != SSL_ERROR_WANT_READ) {
             finish("TLS shutdown failed");
@@ -411,8 +419,9 @@ struct client<Receiver>::connection final {
 };
 
 template<class Receiver>
-client<Receiver>::client(e4pp::queue_handle_type queue, e4pp::dns_handle_type dns, Receiver receiver)
-    : queue_(queue), dns_(dns), receiver_(std::forward<Receiver>(receiver)) {
+client<Receiver>::client(e4pp::queue_handle_type queue, e4pp::dns_handle_type dns, Receiver receiver,
+                         openssl::session_cache* sessions)
+    : queue_(queue), dns_(dns), receiver_(std::forward<Receiver>(receiver)), sessions_(sessions) {
     static_assert(std::is_copy_constructible_v<Receiver>, "Pass a noncopyable receiver by lvalue reference");
     if (!queue_ || !dns_) throw std::invalid_argument("WebSocket client requires an event loop and resolver");
 }
@@ -427,7 +436,7 @@ void client<Receiver>::open(std::string_view url, std::string_view protocol, con
                   bool permessage_deflate) {
     if (!protocol.empty() && !detail::is_token(protocol)) throw std::invalid_argument("Invalid WebSocket subprotocol");
     options.validate();
-    auto next = std::make_unique<connection>(endpoint::parse(url), protocol, receiver_);
+    auto next = std::make_unique<connection>(endpoint::parse(url), protocol, receiver_, sessions_);
 #if E4PPX_HAS_DEFLATE
     next->offer_deflate = permessage_deflate;
 #else
@@ -463,6 +472,12 @@ int client<Receiver>::send_compressed_text(std::string_view text) {
     }
 #endif
     return send_text(text);
+}
+template<class Receiver>
+bool client<Receiver>::tls_session_reused() const noexcept {
+    if (!active_ || !active_->remote.tls || !active_->stream) return false;
+    auto* ssl = bufferevent_openssl_get_ssl(active_->stream);
+    return SSL_is_init_finished(ssl) && SSL_session_reused(ssl);
 }
 template<class Receiver>
 int client<Receiver>::close() {

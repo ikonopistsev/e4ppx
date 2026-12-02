@@ -3,6 +3,7 @@
 #include "e4pp/dns.hpp"
 #include "e4pp/e4pp.hpp"
 #include "e4ppx/ssl/context.hpp"
+#include "e4ppx/ssl/session_cache.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -48,14 +49,17 @@ private:
 
 // All operations and callbacks run on the supplied event loop. The caller owns
 // the loop and a resolver created on that loop. Both outlive the client.
+// The optional TLS session cache belongs to one feeder and outlives the client.
 // Callback views are borrowed for the duration of a call.
 // An lvalue receiver outlives its callbacks. A value receiver is copied into each
 // connection so an active callback can reset, replace or destroy the client.
 template<class Receiver>
 class client final {
 public:
-    client(e4pp::queue_handle_type queue, e4pp::dns_handle_type dns, Receiver receiver);
-    client(e4pp::queue_handle_type, e4pp::dns_handle_type, std::remove_reference_t<Receiver>&&)
+    client(e4pp::queue_handle_type queue, e4pp::dns_handle_type dns, Receiver receiver,
+           openssl::session_cache* sessions = nullptr);
+    client(e4pp::queue_handle_type, e4pp::dns_handle_type, std::remove_reference_t<Receiver>&&,
+           openssl::session_cache* = nullptr)
         requires std::is_lvalue_reference_v<Receiver> = delete;
     client(const client&) = delete;
     client& operator=(const client&) = delete;
@@ -70,6 +74,7 @@ public:
     int send_text(std::string_view message);
     // Sends an ordinary text frame when permessage-deflate was not negotiated.
     int send_compressed_text(std::string_view message);
+    bool tls_session_reused() const noexcept;
     int close();
     void reset() noexcept;  // immediate, silent cancellation
 
@@ -78,11 +83,12 @@ private:
     e4pp::queue_handle_type queue_;
     e4pp::dns_handle_type dns_;
     Receiver receiver_;
+    openssl::session_cache* sessions_;
     std::unique_ptr<connection> active_;
 };
 
 template<class Receiver>
-client(e4pp::queue_handle_type, e4pp::dns_handle_type, Receiver&&) -> client<Receiver>;
+client(e4pp::queue_handle_type, e4pp::dns_handle_type, Receiver&&, openssl::session_cache* = nullptr) -> client<Receiver>;
 
 } // namespace e4ppx::http::ws
 
