@@ -1,135 +1,203 @@
 #pragma once
 
-#include "e4ppx/ssl/rand.hpp"
-#include "e4pp/buffer_event.hpp"
+#include <event2/buffer.h>
+#include <event2/bufferevent.h>
+#include <event2/event.h>
+#include <event2/util.h>
+#if defined(_MSC_VER) && !defined(_SSIZE_T_DEFINED)
+#include <BaseTsd.h>
+typedef SSIZE_T ssize_t;
+#define _SSIZE_T_DEFINED
+#endif
 #include <wslay/wslay.h>
 
-namespace e4ppx {
-namespace http {
-namespace ws {
+#include <cstdint>
+#include <exception>
+#include <functional>
+#include <memory>
+#include <span>
+#include <stdexcept>
+#include <string_view>
+#include <type_traits>
+#include <utility>
 
-using wslay_event_context_ptr = wslay_event_context*;
+namespace e4ppx::http::ws {
 
-namespace detail {
+enum class close_cause { local, peer, transport, framing, callback };
 
-struct wslay_free 
-{
-    void operator()(wslay_event_context_ptr ptr) {
-        wslay_event_context_free(ptr);
-    }
+struct close_info {
+    close_cause cause;
+    short events{};
+    int error{};
+    std::uint16_t sent_code{};
+    std::uint16_t received_code{};
+    std::exception_ptr exception{};
 };
 
-} // namespace detail
+// Takes over the callbacks of an upgraded, caller-owned bufferevent.
+// Use on its event-loop thread. Payload views are valid during on_message.
+// The bufferevent must outlive the adapter or be detached with reset().
+template<class OnMessage, class OnClose>
+class evwslay {
+    struct session : std::enable_shared_from_this<session> {
+        OnMessage message;
+        OnClose closed;
+        bufferevent* bev{};
+        wslay_event_context_ptr ctx{};
+        bool driving{};
+        bool local_close{};
 
-// класс адаптера для wslay
-template<class T>
-struct evwslay {
-    using socket_type = T;
-    using this_type = evwslay<T>;
+        session(OnMessage m, OnClose c) : message(std::move(m)), closed(std::move(c)) {}
+        ~session() { if (ctx) wslay_event_context_free(ctx); }
 
-    socket_type& ws;
-    bufferevent* bev{nullptr};
+        void detach() noexcept {
+            if (bev) {
+                bufferevent_setcb(bev, nullptr, nullptr, nullptr, nullptr);
+                bev = nullptr;
+            }
+        }
 
-    static wslay_event_context_ptr create_client_wslay(this_type& op) {
-        auto cb = wslay_event_callbacks{
-            this_type::recv_cb,
-            this_type::send_cb,
-            [](wslay_event_context_ptr ctx, 
-                uint8_t *buf, size_t len, void*) {
-                e4ppx::openssl::rand rnd;
-                rnd(buf, len);
-                return int{};
-            },
-            nullptr, /* on_frame_recv_start_callback */
-            nullptr, /* on_frame_recv_callback */
-            nullptr, /* on_frame_recv_end_callback */
-            this_type::on_msg_recv_cb,
-        };
+        void finish(close_info info) noexcept {
+            if (!bev) return;
+            info.sent_code = wslay_event_get_status_code_sent(ctx);
+            info.received_code = wslay_event_get_status_code_received(ctx);
+            detach();
+            std::invoke(closed, info);
+        }
 
-        wslay_event_context_ptr rc = nullptr;
-        wslay_event_context_client_init(&rc, &cb, &rc);
+        static ssize_t receive(wslay_event_context_ptr ctx, std::uint8_t* dst,
+                               std::size_t len, int, void* arg) noexcept {
+            auto* bev = static_cast<session*>(arg)->bev;
+            int n = bev ? evbuffer_remove(bufferevent_get_input(bev), dst, len) : 0;
+            if (n > 0) return n;
+            wslay_event_set_error(ctx, n == 0 ? WSLAY_ERR_WOULDBLOCK : WSLAY_ERR_CALLBACK_FAILURE);
+            return -1;
+        }
+
+        static ssize_t transmit(wslay_event_context_ptr ctx, const std::uint8_t* data,
+                                std::size_t len, int, void* arg) noexcept {
+            auto* bev = static_cast<session*>(arg)->bev;
+            if (bev && bufferevent_write(bev, data, len) == 0)
+                return static_cast<ssize_t>(len);
+            wslay_event_set_error(ctx, WSLAY_ERR_CALLBACK_FAILURE);
+            return -1;
+        }
+
+        static int mask(wslay_event_context_ptr, std::uint8_t* dst,
+                        std::size_t len, void*) noexcept {
+            evutil_secure_rng_get_bytes(dst, len);
+            return 0;
+        }
+
+        static void deliver(wslay_event_context_ptr,
+                            const wslay_event_on_msg_recv_arg* msg, void* arg) noexcept {
+            auto& self = *static_cast<session*>(arg);
+            if (!self.bev) return;
+            try {
+                std::invoke(self.message, static_cast<wslay_opcode>(msg->opcode),
+                            std::span<const std::uint8_t>{msg->msg, msg->msg_length});
+            } catch (...) {
+                close_info info{close_cause::callback};
+                info.exception = std::current_exception();
+                self.finish(info);
+            }
+        }
+
+        void drive(bool read) noexcept {
+            if (driving || !bev) return;
+            driving = true;
+            int rc = read ? wslay_event_recv(ctx) : 0;
+            if (bev && rc == 0) rc = wslay_event_send(ctx);
+            if (bev && rc != 0) {
+                finish({close_cause::framing, 0, rc});
+            } else if (bev) {
+                bool reading = wslay_event_want_read(ctx) != 0;
+                bool writing = wslay_event_want_write(ctx) ||
+                               evbuffer_get_length(bufferevent_get_output(bev)) != 0;
+                if (!reading && !writing && wslay_event_get_close_sent(ctx)) {
+                    auto cause = close_cause::framing;
+                    if (local_close) cause = close_cause::local;
+                    else if (wslay_event_get_close_received(ctx)) cause = close_cause::peer;
+                    finish({cause});
+                } else {
+                    short want = (reading ? EV_READ : 0) | (writing ? EV_WRITE : 0);
+                    short enabled = bufferevent_get_enabled(bev) & (EV_READ | EV_WRITE);
+                    if (want & ~enabled) bufferevent_enable(bev, want & ~enabled);
+                    if (enabled & ~want) bufferevent_disable(bev, enabled & ~want);
+                }
+            }
+            driving = false;
+        }
+
+        static std::shared_ptr<session> hold(void* arg) noexcept {
+            return static_cast<session*>(arg)->shared_from_this();
+        }
+        static void readable(bufferevent*, void* arg) noexcept { hold(arg)->drive(true); }
+        static void writable(bufferevent*, void* arg) noexcept { hold(arg)->drive(false); }
+        static void event(bufferevent*, short what, void* arg) noexcept {
+            if (what & (BEV_EVENT_ERROR | BEV_EVENT_EOF | BEV_EVENT_TIMEOUT))
+                hold(arg)->finish({close_cause::transport, what});
+        }
+
+        void attach(bufferevent& stream) {
+            if (evutil_secure_rng_init() != 0) throw std::runtime_error("WebSocket mask RNG");
+            wslay_event_callbacks cb{receive, transmit, mask, nullptr, nullptr, nullptr, deliver};
+            if (wslay_event_context_client_init(&ctx, &cb, this) != 0)
+                throw std::runtime_error("wslay client initialization");
+            if (bufferevent_enable(&stream, EV_READ) != 0)
+                throw std::runtime_error("enabling WebSocket reads");
+            bev = &stream;
+            bufferevent_setcb(bev, readable, writable, event, this);
+            if (evbuffer_get_length(bufferevent_get_input(bev)))
+                bufferevent_trigger(bev, EV_READ, BEV_TRIG_DEFER_CALLBACKS | BEV_TRIG_IGNORE_WATERMARKS);
+        }
+    };
+
+    std::shared_ptr<session> state_;
+
+public:
+    evwslay(bufferevent& bev, OnMessage message, OnClose closed)
+        : state_(std::make_shared<session>(std::move(message), std::move(closed))) {
+        static_assert(std::is_nothrow_invocable_v<OnClose&, const close_info&>,
+                      "The terminal callback must be noexcept");
+        state_->attach(bev);
+    }
+
+    evwslay(const evwslay&) = delete;
+    evwslay& operator=(const evwslay&) = delete;
+    evwslay(evwslay&&) noexcept = default;
+    evwslay& operator=(evwslay&& rhs) noexcept {
+        if (this != &rhs) { reset(); state_ = std::move(rhs.state_); }
+        return *this;
+    }
+    ~evwslay() { reset(); }
+
+    void reset() noexcept {
+        if (state_) state_->detach();
+        state_.reset();
+    }
+
+    // wslay copies the payload before returning from queue_msg.
+    int send(wslay_opcode opcode, std::span<const std::uint8_t> data) {
+        auto s = state_;
+        if (!s || !s->bev || s->local_close) return WSLAY_ERR_NO_MORE_MSG;
+        wslay_event_msg msg{static_cast<std::uint8_t>(opcode), data.data(), data.size()};
+        int rc = wslay_event_queue_msg(s->ctx, &msg);
+        if (rc == 0) s->drive(false);
         return rc;
     }
 
-    std::unique_ptr<wslay_event_context, detail::wslay_free>
-        wslay{create_client_wslay(*this)};
+    int send_text(std::string_view text) {
+        return send(WSLAY_TEXT_FRAME, {reinterpret_cast<const std::uint8_t*>(text.data()), text.size()});
+    }
 
-    ssize_t read(uint8_t *data, size_t len) {
-        auto buf = e4pp::buffer_ref{
-            bufferevent_get_input(e4pp::assert_handle(bev))};
-        auto size = buf.copyout(data, len);
-        buf.drain(size);
-        return size;
-    }
-    ssize_t write(const uint8_t *data, size_t len) {
-        assert(bev);
-        auto buf = e4pp::buffer_ref{
-            bufferevent_get_output(e4pp::assert_handle(bev))};
-        buf.append(data, len);
-        io_update();
-        return len;
-    }
-    void setup(bufferevent* b) {
-        assert(b);
-        bufferevent_setcb(b, this_type::readcb, 
-            this_type::writecb, this_type::eventcb, this);
-        bev = b;
-    }
-    void forward_msg(wslay_opcode opcode, const uint8_t *ptr, std::size_t len) {
-        ws.message(opcode, reinterpret_cast<const char*>(ptr), len);
-        io_update();
-    }
-    static ssize_t recv_cb(wslay_event_context_ptr ctx,
-        uint8_t *data, size_t len, int flags, void *user_data) {
-        assert(user_data);
-        auto a = static_cast<this_type*>(user_data);
-        return a->read(data, len);
-    }
-    static ssize_t send_cb(wslay_event_context_ptr ctx, 
-        const uint8_t *data, size_t len, int flags, void *user_data) {
-        assert(user_data);
-        return static_cast<this_type*>(user_data)->write(data, len);
-    }
-    static void on_msg_recv_cb(wslay_event_context_ptr ctx,
-        const struct wslay_event_on_msg_recv_arg *arg, void *user_data) {
-        assert(user_data);
-        static_cast<this_type*>(user_data)->forward_msg(
-            static_cast<wslay_opcode>(arg->opcode),
-                arg->msg, arg->msg_length);
-    }
-    void event_read() {
-        wslay_event_recv(wslay);
-    }
-    void event_write() {
-        wslay_event_send(wslay);
-    }
-    void event_network(short what) {
-        ws.on_event(what);
-    }
-    static void readcb(bufferevent*, void *user_data) {
-        assert(user_data);
-        static_cast<this_type*>(user_data)->event_read(); 
-    }
-    static void writecb(bufferevent*, void *user_data) {
-        assert(user_data);
-        static_cast<this_type*>(user_data)->event_write();             
-    }
-    static void eventcb(bufferevent*, short what, void *user_data) {
-        assert(user_data);
-        static_cast<this_type*>(user_data)->event_network(what);    
-    }
-    void io_update() {
-        assert(bev);
-        short ev = wslay_event_want_read(wslay) ? EV_READ : 0;
-            ev |= wslay_event_want_write(wslay) ? EV_WRITE : 0;
-        if (ev) {
-            bufferevent_enable(bev, ev);
-        } else {
-            bufferevent_disable(bev, EV_READ|EV_WRITE);
-        }
+    int close(std::uint16_t code = 1000) {
+        auto s = state_;
+        if (!s || !s->bev || s->local_close) return WSLAY_ERR_NO_MORE_MSG;
+        int rc = wslay_event_queue_close(s->ctx, code, nullptr, 0);
+        if (rc == 0) { s->local_close = true; s->drive(false); }
+        return rc;
     }
 };
 
-} // namespace ws
-} // namespace http
-} // namespace e4ppx
+} // namespace e4ppx::http::ws

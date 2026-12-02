@@ -1,0 +1,37 @@
+# Consume sibling submodules without requiring system installations of wslay or libevent.
+function(e4ppx_add_bundled_websocket ext)
+    set(EVENT__LIBRARY_TYPE STATIC CACHE STRING "")
+    set(EVENT__MSVC_STATIC_RUNTIME OFF CACHE BOOL "")
+    set(EVENT__DISABLE_TESTS ON CACHE BOOL "")
+    set(EVENT__DISABLE_REGRESS ON CACHE BOOL "")
+    set(EVENT__DISABLE_SAMPLES ON CACHE BOOL "")
+    set(EVENT__DISABLE_BENCHMARK ON CACHE BOOL "")
+    set(EVENT__DISABLE_MBEDTLS ON CACHE BOOL "")
+    find_package(OpenSSL REQUIRED)
+    add_subdirectory("${ext}/libevent" libevent EXCLUDE_FROM_ALL)
+    add_subdirectory("${ext}/e4pp" e4pp EXCLUDE_FROM_ALL)
+    add_subdirectory("${ext}/e4ppx" e4ppx EXCLUDE_FROM_ALL)
+
+    if(MSVC)
+        # Upstream wslay's CMake passes GCC-only switches to all C compilers.
+        set(src "${ext}/wslay/lib")
+        set(gen "${CMAKE_CURRENT_BINARY_DIR}/wslay/include")
+        set(HAVE_WINSOCK2_H 1)
+        set(PACKAGE_VERSION "1.0.1-DEV")
+        configure_file("${src}/config.h.in" "${gen}/config.h" @ONLY)
+        configure_file("${src}/includes/wslay/wslayver.h.in" "${gen}/wslay/wslayver.h" @ONLY)
+        add_library(wslay STATIC "${src}/wslay_event.c" "${src}/wslay_frame.c"
+                                 "${src}/wslay_net.c" "${src}/wslay_queue.c")
+        target_include_directories(wslay PUBLIC "${src}/includes" "${gen}")
+        target_compile_definitions(wslay PRIVATE HAVE_CONFIG_H)
+        target_compile_options(wslay PRIVATE "/FI${CMAKE_CURRENT_FUNCTION_LIST_DIR}/wslay-msvc.h")
+        target_link_libraries(wslay PUBLIC ws2_32)
+    else()
+        set(WSLAY_CONFIGURE_INSTALL OFF CACHE BOOL "")
+        add_subdirectory("${ext}/wslay" wslay EXCLUDE_FROM_ALL)
+    endif()
+
+    add_library(e4ppx_websocket INTERFACE)
+    target_link_libraries(e4ppx_websocket INTERFACE E4PPX::e4ppx wslay
+                          event_core_static event_extra_static event_openssl_static)
+endfunction()
