@@ -1,11 +1,13 @@
 #pragma once
 
 #include "e4ppx/ssl/context.hpp"
+#include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <type_traits>
+#include <utility>
 
 struct event_base;
 struct evdns_base;
@@ -22,17 +24,39 @@ struct endpoint {
     static endpoint parse(std::string_view url);
 };
 
+// Value receiver for independently supplied functors. Omitted callbacks are no-ops.
+template<class Open = std::nullptr_t, class Text = std::nullptr_t, class Close = std::nullptr_t>
 struct callbacks {
-    std::function<void()> opened;
-    std::function<void(std::string_view)> text;
-    std::function<void(std::string_view)> closed;
+    Open on_open{};
+    Text on_text{};
+    Close on_close{};
+
+    void opened() { call(on_open); }
+    void text(std::string_view message) { call(on_text, message); }
+    void closed(std::string_view reason) { call(on_close, reason); }
+
+private:
+    template<class F, class... Args>
+    static void call(F& fn, Args... args) {
+        if constexpr (!std::is_null_pointer_v<F>) {
+            if constexpr (std::is_pointer_v<F>) {
+                if (!fn) return;
+            }
+            fn(args...);
+        }
+    }
 };
 
 // All operations and callbacks run on the supplied event loop. The caller owns
 // the loop and resolver. Callback views are borrowed for the duration of a call.
+// An lvalue receiver outlives its callbacks. A value receiver is copied into each
+// connection so an active callback can reset, replace or destroy the client.
+template<class Receiver>
 class client final {
 public:
-    client(event_base* base, evdns_base* dns, callbacks handlers);
+    client(event_base* base, evdns_base* dns, Receiver receiver);
+    client(event_base*, evdns_base*, std::remove_reference_t<Receiver>&&)
+        requires std::is_lvalue_reference_v<Receiver> = delete;
     client(const client&) = delete;
     client& operator=(const client&) = delete;
     ~client();
@@ -53,7 +77,13 @@ private:
     struct connection;
     event_base* base_;
     evdns_base* dns_;
-    callbacks handlers_;
+    Receiver receiver_;
     std::unique_ptr<connection> active_;
 };
+
+template<class Receiver>
+client(event_base*, evdns_base*, Receiver&&) -> client<Receiver>;
+
 } // namespace e4ppx::http::ws
+
+#include "detail/client_impl.hpp"

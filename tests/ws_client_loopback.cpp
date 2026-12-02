@@ -1,10 +1,13 @@
 #include "ws_loopback_peer.hpp"
-#include "../src/ws_resolver.hpp"
+#include <e4ppx/http/ws/detail/ws_resolver.hpp>
 #include <e4ppx/http/ws/client.hpp>
 #include <event2/dns.h>
 #include <chrono>
 #include <cstdio>
+#include <optional>
+#include <stop_token>
 #include <thread>
+#include <type_traits>
 
 using namespace std::chrono_literals;
 namespace ws = e4ppx::http::ws;
@@ -21,11 +24,29 @@ struct observations {
 };
 
 class suite {
+public:
+    void opened() {
+        ++seen_.opened;
+        if (seen_.exchange && client_.send_text("hello") != 0) seen_.error = "write from opened callback failed";
+    }
+
+    void text(std::string_view message) {
+        ++seen_.ticks;
+        if (message != seen_.expected_text) seen_.error = "unexpected first WS text";
+        if (seen_.exchange && client_.close() != 0) seen_.error = "close from message callback failed";
+    }
+
+    void closed(std::string_view reason) {
+        ++seen_.closed;
+        seen_.reason.assign(reason);
+    }
+
+private:
     pki certs_;
     handle<event_base, event_base_free> base_{event_base_new()};
     handle<evdns_base, free_dns> dns_{evdns_base_new(base_.get(), 0)};
     observations seen_;
-    ws::client client_;
+    ws::client<suite&> client_;
 
     void drain() {
         require(event_base_loop(base_.get(), EVLOOP_NONBLOCK) >= 0, "dispatch local events");
@@ -144,37 +165,72 @@ class suite {
     void cancel_from_callback(const char* name, bool on_open, bool destroy) {
         begin(name);
         loopback_peer peer{base_.get(), certs_, wire::tls, response::upgrade};
-        std::unique_ptr<ws::client> stream;
-        auto cancel = [&] {
+        struct capture;
+        struct observation {
+            const capture* executing{};
+            bool cancel_returned{};
+            bool released_after_cancel{};
+        } lifetime;
+        struct capture {
+            observation& lifetime;
+            ~capture() {
+                if (lifetime.executing == this) {
+                    lifetime.released_after_cancel = lifetime.cancel_returned;
+                    lifetime.executing = nullptr;
+                }
+            }
+        };
+        std::stop_source stop;
+        auto cancel = [&](const capture& active) {
+            lifetime.executing = &active;
+            stop.request_stop(); // The registered callback resets the connection or destroys its client inline.
+            lifetime.cancel_returned = true;
+        };
+        auto handlers = [&] {
+            return ws::callbacks{
+                [&, probe = capture{lifetime}] { ++seen_.opened; if (on_open) cancel(probe); },
+                [&, probe = capture{lifetime}](std::string_view) { ++seen_.ticks; if (!on_open) cancel(probe); },
+                [&](std::string_view) { ++seen_.closed; }};
+        };
+        using stream_type = decltype(ws::client(base_.get(), dns_.get(), handlers()));
+        static_assert(std::is_same_v<stream_type, ws::client<decltype(handlers())>>);
+        std::optional<stream_type> stream(std::in_place, base_.get(), dns_.get(), handlers());
+        std::stop_callback cancel_stream(stop.get_token(), [&] {
             if (destroy) stream.reset();
             else stream->reset();
-        };
-        stream = std::make_unique<ws::client>(base_.get(), dns_.get(), ws::callbacks{
-            [&] { ++seen_.opened; if (on_open) cancel(); },
-            [&](std::string_view) { ++seen_.ticks; if (!on_open) cancel(); },
-            [&](std::string_view) { ++seen_.closed; }});
+        });
         stream->open(url(peer, wire::tls), "quotes.v1", options());
         wait(peer, [&] { return peer.transport_closed; });
         quiet();
         require(seen_.opened == 1 && seen_.ticks == (on_open ? 0 : 1) && seen_.closed == 0,
                 "unexpected callback during or after cancellation");
+        require(lifetime.released_after_cancel, "active lambda capture was not retained until cancellation returned");
     }
 
     void reopen_from_closed() {
         begin("replace connection inside closed callback");
         loopback_peer first{base_.get(), certs_, wire::tls, response::reject_status};
         loopback_peer second{base_.get(), certs_, wire::mutual_tls, response::upgrade};
-        std::unique_ptr<ws::client> stream;
-        stream = std::make_unique<ws::client>(base_.get(), dns_.get(), ws::callbacks{
-            [&] { ++seen_.opened; },
-            [&](std::string_view text) {
-                ++seen_.ticks;
-                if (text != "tick" || stream->close() != 0) seen_.error = "close of replacement failed";
-            },
-            [&](std::string_view) {
-                if (++seen_.closed == 1) stream->open(url(second, wire::mutual_tls), "quotes.v1", options(true));
-            }});
-        stream->open(url(first, wire::tls), "quotes.v1", options());
+        struct receiver {
+            observations& seen;
+            std::string next_url;
+            e4ppx::openssl::client_options identity;
+
+            void opened() { ++seen.opened; }
+            void text(std::string_view message) {
+                ++seen.ticks;
+                if (message != "tick" || stream->close() != 0) seen.error = "close of replacement failed";
+            }
+            void closed(std::string_view) {
+                if (++seen.closed == 1) stream->open(next_url, "quotes.v1", identity);
+            }
+            ws::client<receiver&>* stream{};
+        } sink{seen_, url(second, wire::mutual_tls), options(true)};
+        ws::client stream(base_.get(), dns_.get(), sink);
+        static_assert(std::is_same_v<decltype(stream), ws::client<receiver&>>);
+        static_assert(!std::is_constructible_v<ws::client<const receiver&>, event_base*, evdns_base*, receiver&&>);
+        sink.stream = &stream;
+        stream.open(url(first, wire::tls), "quotes.v1", options());
         wait(second, [&] { return seen_.closed == 2; });
         quiet();
         require(first.failure.empty() && first.requests == 1 && second.client_authenticated &&
@@ -214,20 +270,7 @@ class suite {
     }
 
 public:
-    suite() : client_(base_.get(), dns_.get(), ws::callbacks{
-        [this] {
-            ++seen_.opened;
-            if (seen_.exchange && client_.send_text("hello") != 0) seen_.error = "write from opened callback failed";
-        },
-        [this](std::string_view text) {
-            ++seen_.ticks;
-            if (text != seen_.expected_text) seen_.error = "unexpected first WS text";
-            if (seen_.exchange && client_.close() != 0) seen_.error = "close from message callback failed";
-        },
-        [this](std::string_view reason) {
-            ++seen_.closed;
-            seen_.reason.assign(reason);
-        }}) {
+    suite() : client_(base_.get(), dns_.get(), *this) {
         require(base_ && dns_, "create local event loop and resolver");
         require(evdns_base_load_hosts(dns_.get(), certs_.dir.file("hosts").c_str()) == 0,
                 "load loopback-only names");
@@ -239,7 +282,7 @@ public:
         success("WSS with trusted server and DNS SNI", wire::tls, "localhost");
         success("WSS with server IP SAN", wire::tls, "127.0.0.1");
         success("mTLS with client intermediate chain", wire::mutual_tls, "localhost");
-#ifdef E4PPX_HAS_DEFLATE
+#if E4PPX_HAS_DEFLATE
         success("permessage-deflate over mutual TLS", wire::mutual_tls, "localhost", false, response::compressed_upgrade);
 #endif
 

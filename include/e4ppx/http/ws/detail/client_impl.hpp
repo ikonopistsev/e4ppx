@@ -1,3 +1,5 @@
+#pragma once
+
 #include "e4ppx/http/ws/client.hpp"
 #include "e4ppx/http/ws/evwslay.hpp"
 #include "e4ppx/ssl/bev.hpp"
@@ -15,7 +17,7 @@
 
 namespace e4ppx::http::ws {
 
-endpoint endpoint::parse(std::string_view url) {
+inline endpoint endpoint::parse(std::string_view url) {
     if (url.empty() || std::any_of(url.begin(), url.end(), [](unsigned char c) { return c <= 32 || c == 127; }))
         throw std::invalid_argument("Invalid WebSocket server URL");
     e4pp::uri uri(url);
@@ -42,11 +44,11 @@ endpoint endpoint::parse(std::string_view url) {
     return ep;
 }
 
-namespace {
+namespace detail {
 using namespace std::chrono_literals;
-constexpr std::size_t max_headers = 16 * 1024;
-constexpr auto connect_timeout = 10s;
-constexpr timeval close_timeout{3, 0};
+inline constexpr std::size_t max_headers = 16 * 1024;
+inline constexpr auto connect_timeout = 10s;
+inline constexpr timeval close_timeout{3, 0};
 
 constexpr std::chrono::microseconds tcp_attempt_timeout(std::chrono::microseconds remaining,
                                                        std::int64_t addresses) noexcept {
@@ -62,7 +64,7 @@ static_assert(tcp_attempt_timeout(10s, 6) == 1'333'333us);
 static_assert(tcp_attempt_timeout(900ms, 3) == 200ms);
 static_assert(tcp_attempt_timeout(10s, 1) == 8s);
 
-std::string transport_error(bufferevent* bev, bool tls, short events) {
+inline std::string transport_error(bufferevent* bev, bool tls, short events) {
     if (tls) {
         if (auto* ssl = bufferevent_openssl_get_ssl(bev)) {
             long verify = SSL_get_verify_result(ssl);
@@ -78,9 +80,10 @@ std::string transport_error(bufferevent* bev, bool tls, short events) {
     const auto error = EVUTIL_SOCKET_ERROR();
     return error ? std::string("Socket: ") + evutil_socket_error_to_string(error) : "Transport error";
 }
-} // namespace
+} // namespace detail
 
-struct client::connection final {
+template<class Receiver>
+struct client<Receiver>::connection final {
     detail::callback_lifetime<connection> lifetime;
     struct frame_message {
         connection* self;
@@ -96,17 +99,15 @@ struct client::connection final {
                         if (self->websocket->fail(error.code) != 0) self->finish("Invalid compressed WebSocket text");
                         return;
                     }
-                    if (self->handlers.text) self->handlers.text(text);
+                    self->receiver.text(text);
                     return;
                 }
 #else
                 (void)compressed;
 #endif
-                if (self->handlers.text) {
-                    const auto text = bytes.empty() ? std::string_view{} :
-                        std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-                    self->handlers.text(text);
-                }
+                const auto text = bytes.empty() ? std::string_view{} :
+                    std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+                self->receiver.text(text);
             } else if (op == WSLAY_CONNECTION_CLOSE) {
                 self->arm_close_deadline();
             } else if (op == WSLAY_BINARY_FRAME) {
@@ -121,7 +122,7 @@ struct client::connection final {
             try {
                 switch (info.cause) {
                 case close_cause::transport:
-                    self->finish(transport_error(self->stream.handle(), self->remote.tls, info.events));
+                    self->finish(detail::transport_error(self->stream.handle(), self->remote.tls, info.events));
                     break;
                 case close_cause::local: self->end_websocket("Local WebSocket close"); break;
                 case close_cause::peer:
@@ -141,7 +142,7 @@ struct client::connection final {
     using frames = evwslay<frame_message, frame_closed>;
     endpoint remote;
     std::string protocol;
-    callbacks handlers;
+    Receiver receiver;
     detail::resolver lookup;
     detail::resolver::addresses addresses;
     const evutil_addrinfo* next_address{};
@@ -161,8 +162,8 @@ struct client::connection final {
     std::string request;
     std::size_t consumed_headers{};
 
-    connection(endpoint remote, std::string_view protocol, callbacks handlers)
-        : remote(std::move(remote)), protocol(protocol), handlers(std::move(handlers)) {}
+    connection(endpoint remote, std::string_view protocol, Receiver& source)
+        : remote(std::move(remote)), protocol(protocol), receiver(source) {}
 
     ~connection() { cancel(); }
 
@@ -185,7 +186,7 @@ struct client::connection final {
     void finish(std::string_view reason) noexcept {
         if (!timer) return;
         cancel();
-        try { if (handlers.closed) handlers.closed(reason); } catch (...) {}
+        try { receiver.closed(reason); } catch (...) {}
     }
 
     static void deadline(evutil_socket_t, short, void* arg) noexcept {
@@ -209,7 +210,7 @@ struct client::connection final {
             if (what & (BEV_EVENT_ERROR | BEV_EVENT_EOF | BEV_EVENT_TIMEOUT)) {
                 if (evbuffer_get_length(bufferevent_get_input(bev))) self->read_upgrade();
                 if (self->websocket) self->websocket->transport_event(what);
-                else if (self->stream) self->finish(transport_error(bev, self->remote.tls, what));
+                else if (self->stream) self->finish(detail::transport_error(bev, self->remote.tls, what));
             } else if (what & BEV_EVENT_CONNECTED) {
                 if (self->remote.tls) {
                     auto* ssl = bufferevent_openssl_get_ssl(bev);
@@ -242,8 +243,8 @@ struct client::connection final {
             throw std::invalid_argument("TLS files require a wss:// server URL");
         }
         timer.reset(evtimer_new(base, deadline, this));
-        connect_deadline = std::chrono::steady_clock::now() + connect_timeout;
-        const auto timeout = e4pp::make_timeval(connect_timeout);
+        connect_deadline = std::chrono::steady_clock::now() + detail::connect_timeout;
+        const auto timeout = e4pp::make_timeval(detail::connect_timeout);
         if (!timer || evtimer_add(timer.get(), &timeout) < 0)
             throw std::runtime_error("Cannot start WebSocket connect timer");
     }
@@ -267,7 +268,7 @@ struct client::connection final {
         while (next_address) {
             const auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(
                 connect_deadline - std::chrono::steady_clock::now());
-            const auto attempt = tcp_attempt_timeout(remaining, addresses_left--);
+            const auto attempt = detail::tcp_attempt_timeout(remaining, addresses_left--);
             if (attempt.count() == 0) {
                 finish("WebSocket connection timed out");
                 return;
@@ -284,7 +285,7 @@ struct client::connection final {
                 throw std::runtime_error("Cannot set TCP connect timeout");
             if (bufferevent_socket_connect(tcp, address->ai_addr, static_cast<int>(address->ai_addrlen)) == 0)
                 return;
-            error = transport_error(tcp, false, BEV_EVENT_ERROR);
+            error = detail::transport_error(tcp, false, BEV_EVENT_ERROR);
         }
         finish(error);
     }
@@ -294,7 +295,7 @@ struct client::connection final {
         auto guard = self->lifetime.enter();
         try {
             if (what & (BEV_EVENT_ERROR | BEV_EVENT_EOF | BEV_EVENT_TIMEOUT))
-                self->dial_next(transport_error(bev, false, what));
+                self->dial_next(detail::transport_error(bev, false, what));
             else if (what & BEV_EVENT_CONNECTED)
                 self->tcp_connected();
         } catch (const std::exception& e) { self->finish(e.what()); }
@@ -323,7 +324,7 @@ struct client::connection final {
                 throw std::runtime_error("Cannot clear TCP connect timeout");
         }
         stream.set_cb(on_read, nullptr, on_event, this);
-        stream.set_watermark(EV_READ, 0, max_headers);
+        stream.set_watermark(EV_READ, 0, detail::max_headers);
         stream.enable(EV_READ | EV_WRITE);
         if (!remote.tls) stream.write(request);
     }
@@ -334,13 +335,13 @@ struct client::connection final {
         for (;;) {
             auto at = evbuffer_search(input, "\r\n\r\n", 4, nullptr);
             if (at.pos < 0) {
-                if (evbuffer_get_length(input) + consumed_headers >= max_headers)
+                if (evbuffer_get_length(input) + consumed_headers >= detail::max_headers)
                     throw std::runtime_error("WebSocket upgrade headers too large");
                 return;
             }
             const auto length = static_cast<std::size_t>(at.pos) + 4;
             consumed_headers += length;
-            if (consumed_headers > max_headers) throw std::runtime_error("WebSocket upgrade headers too large");
+            if (consumed_headers > detail::max_headers) throw std::runtime_error("WebSocket upgrade headers too large");
             auto* bytes = evbuffer_pullup(input, static_cast<ev_ssize_t>(length));
             if (!bytes) throw std::bad_alloc();
             detail::deflate_parameters deflate;
@@ -356,13 +357,13 @@ struct client::connection final {
 #endif
             websocket.emplace(*bev, frame_message{this}, frame_closed{this}, default_max_message_size,
                               deflate.server_window_bits != 0);
-            if (handlers.opened) handlers.opened();
+            receiver.opened();
             return;
         }
     }
 
     void arm_close_deadline() {
-        if (!evtimer_pending(timer.get(), nullptr) && evtimer_add(timer.get(), &close_timeout) < 0)
+        if (!evtimer_pending(timer.get(), nullptr) && evtimer_add(timer.get(), &detail::close_timeout) < 0)
             throw std::runtime_error("Cannot start WebSocket close timer");
     }
 
@@ -409,19 +410,24 @@ struct client::connection final {
     }
 };
 
-client::client(event_base* base, evdns_base* dns, callbacks handlers)
-    : base_(base), dns_(dns), handlers_(std::move(handlers)) {
+template<class Receiver>
+client<Receiver>::client(event_base* base, evdns_base* dns, Receiver receiver)
+    : base_(base), dns_(dns), receiver_(std::forward<Receiver>(receiver)) {
+    static_assert(std::is_copy_constructible_v<Receiver>, "Pass a noncopyable receiver by lvalue reference");
     if (!base_ || !dns_) throw std::invalid_argument("WebSocket client requires an event loop and resolver");
 }
-client::~client() { reset(); }
-void client::open(std::string_view url, std::string_view protocol, const openssl::client_options& options) {
+template<class Receiver>
+client<Receiver>::~client() { reset(); }
+template<class Receiver>
+void client<Receiver>::open(std::string_view url, std::string_view protocol, const openssl::client_options& options) {
     open(url, protocol, options, false);
 }
-void client::open(std::string_view url, std::string_view protocol, const openssl::client_options& options,
+template<class Receiver>
+void client<Receiver>::open(std::string_view url, std::string_view protocol, const openssl::client_options& options,
                   bool permessage_deflate) {
     if (!protocol.empty() && !detail::is_token(protocol)) throw std::invalid_argument("Invalid WebSocket subprotocol");
     options.validate();
-    auto next = std::make_unique<connection>(endpoint::parse(url), protocol, handlers_);
+    auto next = std::make_unique<connection>(endpoint::parse(url), protocol, receiver_);
 #if E4PPX_HAS_DEFLATE
     next->offer_deflate = permessage_deflate;
 #else
@@ -435,12 +441,14 @@ void client::open(std::string_view url, std::string_view protocol, const openssl
     try { conn->lookup.start(dns_, conn->remote.host.c_str(), conn->remote.port, connection::resolved, conn); }
     catch (const std::exception& e) { conn->finish(e.what()); }
 }
-int client::send_text(std::string_view text) {
+template<class Receiver>
+int client<Receiver>::send_text(std::string_view text) {
     if (!active_ || !active_->websocket) return WSLAY_ERR_NO_MORE_MSG;
     auto guard = active_->lifetime.enter();
     return active_->websocket->send_text(text);
 }
-int client::send_compressed_text(std::string_view text) {
+template<class Receiver>
+int client<Receiver>::send_compressed_text(std::string_view text) {
 #if E4PPX_HAS_DEFLATE
     if (active_ && active_->websocket && active_->codec) {
         auto guard = active_->lifetime.enter();
@@ -456,12 +464,14 @@ int client::send_compressed_text(std::string_view text) {
 #endif
     return send_text(text);
 }
-int client::close() {
+template<class Receiver>
+int client<Receiver>::close() {
     if (!active_ || !active_->timer) return WSLAY_ERR_NO_MORE_MSG;
     auto guard = active_->lifetime.enter();
     return active_->graceful_close();
 }
-void client::reset() noexcept {
+template<class Receiver>
+void client<Receiver>::reset() noexcept {
     if (!active_) return;
     active_->cancel();
     active_->lifetime.retire(std::move(active_));

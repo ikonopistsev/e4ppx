@@ -19,41 +19,48 @@ namespace {
 
 void free_dns(evdns_base* base) { evdns_base_free(base, 0); }
 
+struct exchange {
+    event_base* base;
+    unsigned open_count{}, text_count{}, close_count{};
+    bool write_failed{};
+
+    void opened() {
+        ++open_count;
+        write_failed = client.send_text("opened") != 0;
+    }
+    void text(std::string_view message) {
+        ++text_count;
+        // Keep the 16 MiB receive-boundary check independent of the send queue.
+        const auto sent = message.size() > 1024 * 1024
+            ? client.send_text("bytes=" + std::to_string(message.size()))
+            : client.send_compressed_text(message);
+        if (sent != 0) write_failed = true;
+    }
+    void closed(std::string_view) {
+        ++close_count;
+        event_base_loopbreak(base);
+    }
+
+    ws::client<exchange&> client;
+    exchange(event_base* base, evdns_base* dns) : base(base), client(base, dns, *this) {}
+};
+
 int run(const char* url, bool offer) {
     std::unique_ptr<event_base, decltype(&event_base_free)> base(event_base_new(), event_base_free);
     if (!base) throw std::runtime_error("create test event base");
     std::unique_ptr<evdns_base, decltype(&free_dns)> dns(evdns_base_new(base.get(), 0), free_dns);
     if (!dns) throw std::runtime_error("create local resolver");
 
-    unsigned opened{}, texts{}, closed{};
-    bool write_failed{};
-    ws::client client(base.get(), dns.get(), {
-        [&] {
-            ++opened;
-            write_failed = client.send_text("opened") != 0;
-        },
-        [&](std::string_view text) {
-            ++texts;
-            // Keep the 16 MiB receive-boundary check independent of the send queue.
-            const auto sent = text.size() > 1024 * 1024
-                ? client.send_text("bytes=" + std::to_string(text.size()))
-                : client.send_compressed_text(text);
-            if (sent != 0) write_failed = true;
-        },
-        [&](std::string_view) {
-            ++closed;
-            event_base_loopbreak(base.get());
-        }
-    });
-    if (offer) client.open(url, "interop.v1", {}, true);
-    else client.open(url, "interop.v1");
+    exchange peer{base.get(), dns.get()};
+    if (offer) peer.client.open(url, "interop.v1", {}, true);
+    else peer.client.open(url, "interop.v1");
     const timeval deadline{5, 0};
     event_base_loopexit(base.get(), &deadline);
     event_base_dispatch(base.get());
-    client.reset();
+    peer.client.reset();
     event_base_loop(base.get(), EVLOOP_NONBLOCK);
-    std::printf("%u %u %u\n", opened, texts, closed);
-    return write_failed || closed != 1 ? 1 : 0;
+    std::printf("%u %u %u\n", peer.open_count, peer.text_count, peer.close_count);
+    return peer.write_failed || peer.close_count != 1 ? 1 : 0;
 }
 
 } // namespace

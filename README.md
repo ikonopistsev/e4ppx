@@ -9,7 +9,22 @@ e4ppx_add_bundled_websocket("${CMAKE_CURRENT_SOURCE_DIR}/ext")
 target_link_libraries(my_target PRIVATE e4ppx_websocket)
 ```
 
-`e4ppx::http::ws::client` handles DNS, TCP, optional TLS, the WebSocket upgrade and framing. Supply an event base, its DNS base and the `opened`, `text` and `closed` callbacks. Access the client on the owning event loop. Callback string views are valid until the callback returns. `close()` initiates the WebSocket close handshake. `reset()` cancels the connection immediately and suppresses further callbacks. Allow the event loop to dispatch pending DNS cancellations before releasing it.
+The header-only `e4ppx::http::ws::client` handles DNS, TCP, optional TLS, the WebSocket upgrade and framing. Bind an event-loop receiver directly.
+
+```cpp
+namespace ws = e4ppx::http::ws;
+
+struct feed {
+    void opened();
+    void text(std::string_view message);
+    void closed(std::string_view reason);
+};
+
+feed receiver;
+ws::client<feed&> stream(base, dns, receiver);
+```
+
+The receiver lives through its last callback. The client calls its three methods directly. To supply independent functors, pass a value such as `ws::callbacks{on_open, on_text, on_close}` as the third constructor argument. Each connection owns a copy of that bundle. Omitted or null handlers in the bundle are allowed. Access the client on the owning event loop. Callback string views are valid until the callback returns. Callbacks may reset, reopen or destroy the client. `close()` initiates the WebSocket close handshake. `reset()` cancels immediately and suppresses further callbacks. Allow the event loop to dispatch pending DNS cancellations before releasing it.
 
 For WSS, the client verifies the peer identity against the URL and checks the certificate chain. `openssl::client_options` accepts a private CA bundle (`ca_file`) or uses the default trust paths, including the Windows ROOT store with OpenSSL 3.2 and later. Supply a client PEM chain (`cert_file`) and matching PEM key (`key_file`) for mTLS.
 
