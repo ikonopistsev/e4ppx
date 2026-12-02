@@ -120,7 +120,7 @@ class evwslay {
             }
         }
 
-        void drive(bool read) noexcept {
+        void drive(bool read, short events = 0) noexcept {
             if (driving || !bev) return;
             auto guard = lifetime.enter();
             driving = true;
@@ -136,7 +136,7 @@ class evwslay {
                     auto cause = close_cause::framing;
                     if (local_close) cause = close_cause::local;
                     else if (wslay_event_get_close_received(ctx)) cause = close_cause::peer;
-                    finish({cause});
+                    finish({cause, events});
                 } else {
                     short want = (reading ? EV_READ : 0) | (writing ? EV_WRITE : 0);
                     short enabled = bufferevent_get_enabled(bev) & (EV_READ | EV_WRITE);
@@ -154,7 +154,7 @@ class evwslay {
             auto* self = static_cast<session*>(arg);
             auto guard = self->lifetime.enter();
             if (self->bev && evbuffer_get_length(bufferevent_get_input(self->bev)))
-                self->drive(true);
+                self->drive(true, what);
             if (self->bev && wslay_event_get_close_received(self->ctx))
                 self->finish({self->local_close ? close_cause::local : close_cause::peer, what});
             else if (self->bev) self->finish({close_cause::transport, what});

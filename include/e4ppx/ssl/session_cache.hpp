@@ -24,6 +24,7 @@ class session_cache final {
     std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> identity_{nullptr, SSL_CTX_free};
     std::string host_;
     std::uint16_t port_{};
+    std::uint64_t generation_{};
     clock::time_point expires_{};
 
     static bool current(X509* cert) noexcept {
@@ -64,24 +65,27 @@ class session_cache final {
 public:
     // Called after hostname setup on the fresh per-connection context. The
     // native cache records whether TLS 1.3 actually issued a new ticket.
-    void offer(SSL* ssl, std::string_view host, std::uint16_t port) {
+    std::uint64_t offer(SSL* ssl, std::string_view host, std::uint16_t port) {
+        ++generation_;
         auto* ctx = SSL_get_SSL_CTX(ssl);
         SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_CLIENT);
         SSL_CTX_sess_set_cache_size(ctx, 1);
         auto ticket = std::move(ticket_);
         if (port == port_ && host == host_ && ticket && clock::now() < expires_ &&
-            same_identity(ctx) && trusted(ssl) && SSL_set_session(ssl, ticket.get()) == 1) return;
+            same_identity(ctx) && trusted(ssl) && SSL_set_session(ssl, ticket.get()) == 1) return generation_;
         peer_.reset();
         identity_.reset();
         host_.assign(host);
         port_ = port;
         ERR_clear_error(); // a cache miss falls through to ordinary TLS verification
+        return generation_;
     }
 
     // SSL_shutdown has sent close_notify. The current session also includes
     // the most recent TLS 1.3 NewSessionTicket processed during application I/O.
-    void remember(SSL* ssl, std::string_view host, std::uint16_t port, clock::time_point connected) noexcept {
-        if (port != port_ || host != host_ || SSL_get_verify_result(ssl) != X509_V_OK) return;
+    void remember(SSL* ssl, std::uint64_t generation, clock::time_point connected) noexcept {
+        // A retiring connection may finish after a replacement has already opened.
+        if (generation != generation_ || SSL_get_verify_result(ssl) != X509_V_OK) return;
         auto* session = SSL_get0_session(ssl);
         if (!session || !SSL_SESSION_is_resumable(session)) return;
         auto* ctx = SSL_get_SSL_CTX(ssl);
@@ -95,7 +99,10 @@ public:
                 identity_.reset(ctx);
             }
             // Renewed tickets must not extend the lifetime of the original authentication.
-            expires_ = connected + std::chrono::seconds(SSL_SESSION_get_timeout(session));
+            auto lifetime = std::chrono::seconds(SSL_SESSION_get_timeout(session));
+            const auto hint = std::chrono::seconds(SSL_SESSION_get_ticket_lifetime_hint(session));
+            if (hint.count() > 0 && hint < lifetime) lifetime = hint;
+            expires_ = connected + lifetime;
         }
         if (clock::now() < expires_) ticket_.reset(SSL_SESSION_dup(session));
     }

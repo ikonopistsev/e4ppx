@@ -120,7 +120,13 @@ struct client<Receiver>::connection final {
         void operator()(const close_info& info) const noexcept {
             auto guard = self->lifetime.enter();
             try {
-                switch (info.cause) {
+                auto cause = info.cause;
+                if (info.events && self->remote.tls) {
+                    auto* ssl = bufferevent_openssl_get_ssl(self->stream);
+                    if ((info.events & (BEV_EVENT_ERROR | BEV_EVENT_TIMEOUT)) ||
+                        !(SSL_get_shutdown(ssl) & SSL_RECEIVED_SHUTDOWN)) cause = close_cause::transport;
+                }
+                switch (cause) {
                 case close_cause::transport:
                     self->finish(detail::transport_error(self->stream.handle(), self->remote.tls, info.events));
                     break;
@@ -144,6 +150,7 @@ struct client<Receiver>::connection final {
     std::string protocol;
     Receiver receiver;
     openssl::session_cache* sessions;
+    std::uint64_t session_generation{};
     std::chrono::steady_clock::time_point tls_connected{};
     detail::resolver lookup;
     detail::resolver::addresses addresses;
@@ -311,7 +318,7 @@ struct client<Receiver>::connection final {
         if (remote.tls) {
             // Transfer the connected socket to the preconfigured TLS session.
             // Certificate and handshake failures terminate this connection.
-            if (sessions) sessions->offer(bufferevent_openssl_get_ssl(stream), remote.host, remote.port);
+            if (sessions) session_generation = sessions->offer(bufferevent_openssl_get_ssl(stream), remote.host, remote.port);
             tcp.disable(EV_READ | EV_WRITE);
             const auto fd = tcp.get_fd();
             tcp.set(-1);
@@ -385,7 +392,7 @@ struct client<Receiver>::connection final {
         ERR_clear_error();
         const int result = SSL_shutdown(ssl);
         if (result >= 0) { // our alert was sent
-            if (sessions) sessions->remember(ssl, remote.host, remote.port, tls_connected);
+            if (sessions) sessions->remember(ssl, session_generation, tls_connected);
             finish(close_reason);
             return;
         }

@@ -121,6 +121,131 @@ private:
         }
     }
 
+    void resumption(int version) {
+        begin(version == TLS1_2_VERSION ? "TLS 1.2 session resumption" : "TLS 1.3 session resumption");
+        constexpr auto mode = wire::mutual_tls;
+        loopback_peer peer{base_.get(), certs_, mode, response::upgrade};
+        peer.test_tickets(version);
+        e4ppx::openssl::session_cache cache;
+        ws::client stream(base_.get(), dns_.get(), *this, &cache);
+        auto config = options(true);
+        config.ca_file = certs_.dir.file("resume-ca.pem");
+        config.cert_file = certs_.dir.file("resume-client.pem");
+        config.key_file = certs_.dir.file("resume-key.pem");
+
+        // A deployment may replace PEM contents without changing either metadata value.
+        const auto timestamp = std::filesystem::file_time_type::clock::now();
+        auto keep_metadata = [&](const std::string& path) {
+            const auto size = std::filesystem::file_size(path);
+            require(size <= 4096, "oversized fixture PEM");
+            std::ofstream out(path, std::ios::binary | std::ios::app);
+            out << std::string(4096 - static_cast<std::size_t>(size), '\n');
+            out.close();
+            require(!out.fail(), "pad fixture PEM");
+            std::filesystem::last_write_time(path, timestamp);
+        };
+        auto write_ca = [&](const identity& ca) {
+            certs_.write_cert("resume-ca.pem", ca);
+            keep_metadata(config.ca_file);
+        };
+        auto write_identity = [&](const identity& id) {
+            certs_.write_cert("resume-client.pem", id, &certs_.client_issuer);
+            certs_.write_key("resume-key.pem", id);
+            keep_metadata(config.cert_file);
+            keep_metadata(config.key_file);
+        };
+        write_ca(certs_.root);
+        write_identity(certs_.client);
+
+        const char* host = "localhost";
+        auto serial = ASN1_INTEGER_get(X509_get0_serialNumber(certs_.client.cert.get()));
+        enum class exchange { full, resumed, declined };
+        auto connect = [&](exchange expected) {
+            const int offers = peer.offered_tickets;
+            peer.disconnect();
+            seen_ = {};
+            peer.decline_ticket = expected == exchange::declined;
+            stream.open(url(peer, mode, host), "quotes.v1", config);
+            wait(peer, [&] { return seen_.ticks || seen_.closed; });
+            if (!seen_.ticks) throw std::runtime_error("session test failed to upgrade: " + seen_.reason);
+            require(seen_.opened == 1 && peer.client_serial == serial, "wrong authenticated mTLS identity");
+            require(stream.tls_session_reused() == (expected == exchange::resumed) &&
+                    peer.resumed == (expected == exchange::resumed), "client/server resumption result");
+            require(peer.offered_tickets == offers + (expected != exchange::full),
+                    "unexpected ticket offer at the server");
+        };
+        auto clean_close = [&] {
+            require(stream.close() == 0, "initiate clean close");
+            wait(peer, [&] { return seen_.closed == 1 && peer.transport_closed; });
+            require(peer.received_close_notify, "missing TLS alert on a resumable connection");
+        };
+
+        connect(exchange::full);
+        clean_close();
+        connect(exchange::resumed);
+        clean_close();
+        connect(exchange::resumed);
+        clean_close();
+        connect(exchange::declined); // A valid ticket reached the server; it deliberately refused it.
+        clean_close();
+        connect(exchange::resumed);
+        clean_close();
+
+        host = "127.0.0.1"; // Same listener, same certificate, different reference identity.
+        connect(exchange::full);
+        {
+            // A second attempt claims the cache before this full handshake's connection closes.
+            auto ctx = e4ppx::openssl::context::create_client(config);
+            e4ppx::openssl::session newer(ctx.handle());
+            newer.set_hostname(host);
+            cache.offer(newer.handle(), host, peer.port);
+        }
+        clean_close();
+        connect(exchange::full); // The older connection could otherwise write its ticket back.
+        clean_close();
+        connect(exchange::resumed);
+        stream.reset();
+        wait(peer, [&] { return peer.transport_closed; });
+        require(!peer.received_close_notify && !seen_.closed, "client reset was not abrupt and silent");
+        connect(exchange::full);
+        clean_close();
+        connect(exchange::resumed);
+        peer.disconnect(); // TCP loss with no TLS alert or WS Close.
+        wait(peer, [&] { return seen_.closed == 1; });
+        connect(exchange::full);
+        clean_close();
+
+        auto replacement = issue("rotated feeder", 8, &certs_.client_issuer, false, "clientAuth");
+        write_identity(replacement);
+        serial = ASN1_INTEGER_get(X509_get0_serialNumber(replacement.cert.get()));
+        connect(exchange::full);
+        clean_close();
+        connect(exchange::resumed);
+        clean_close();
+
+        write_ca(certs_.other_root);
+        const int requests = peer.requests, offers = peer.offered_tickets;
+        peer.disconnect();
+        seen_ = {};
+        stream.open(url(peer, mode, host), "quotes.v1", config);
+        wait(peer, [&] { return seen_.closed || seen_.opened; });
+        require(!seen_.opened && !seen_.ticks && !seen_.reason.empty() && peer.requests == requests &&
+                peer.offered_tickets == offers, "a replaced CA still authenticated the old session");
+        write_ca(certs_.root);
+        connect(exchange::full);
+        clean_close();
+
+        if (version == TLS1_3_VERSION) {
+            peer.tickets_per_handshake = 0;
+            connect(exchange::resumed); // Consume the existing ticket; the server issues no replacement.
+            clean_close();
+            connect(exchange::full);
+            clean_close();
+            connect(exchange::full); // The last full handshake did not issue any ticket either.
+            clean_close();
+        }
+    }
+
     void resolver_lifetime() {
         begin("DNS order, synchronous hosts result and deferred cancellation");
         using resolver = ws::detail::resolver;
@@ -337,6 +462,8 @@ public:
         cancel_from_callback("reset during text", false, false);
         cancel_from_callback("destroy sole client during text", false, true);
         reopen_from_closed();
+        resumption(TLS1_2_VERSION);
+        resumption(TLS1_3_VERSION);
         reject_tls_before_fallback();
         success("mTLS on the second resolved address", wire::mutual_tls, "fallback.test");
     }

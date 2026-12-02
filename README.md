@@ -28,6 +28,8 @@ The receiver lives through its last callback. The client calls its three methods
 
 For WSS, the client verifies the peer identity against the URL and checks the certificate chain. `openssl::client_options` accepts a private CA bundle (`ca_file`) or uses the default trust paths, including the Windows ROOT store with OpenSSL 3.2 and later. Supply a client PEM chain (`cert_file`) and matching PEM key (`key_file`) for mTLS.
 
+To resume TLS across orderly WebSocket reconnects, keep an `e4ppx::openssl::session_cache` per feeder and pass its address as the fourth `ws::client` constructor argument. A later client on the same host and port can use the cache after its predecessor has stopped. The client reloads trust and identity on each attempt. In `opened()`, `tls_session_reused()` reports whether the server accepted the session.
+
 `e4ppx::http::ws::evwslay` accepts message and close functors and installs the callbacks on an already upgraded bufferevent. The caller owns the bufferevent and keeps it alive until the adapter has detached.
 
 For optional RFC 7692 support, place a zlib-ng checkout next to wslay and pass `DEFLATE ON` to `e4ppx_add_bundled_websocket`. The library links the native zlib-ng implementation statically. To offer the extension on one connection, call `open(url, subprotocol, tls, true)`. The client accepts plain messages on every connection and inflates negotiated messages before invoking the text callback. `send_text` keeps the supplied message plain. `send_compressed_text` uses DEFLATE when the peer has agreed to it.

@@ -78,17 +78,22 @@ class loopback_peer {
 
     void accept(evutil_socket_t fd) {
         ++connections;
-        if (connections != 1) {
+        if (stream_) {
             evutil_closesocket(fd);
             throw std::runtime_error("second connection in a single attempt");
         }
+        upgraded_ = client_authenticated = transport_closed = received_close_notify = false;
+        resumed = false;
+        client_serial = 0;
         const int flags = BEV_OPT_CLOSE_ON_FREE | BEV_OPT_DEFER_CALLBACKS;
         if (context_) {
-            SSL* ssl = SSL_new(context_.get());
-            if (!ssl) evutil_closesocket(fd);
-            require(ssl, "create TLS test connection");
+            handle<SSL, SSL_free> ssl{SSL_new(context_.get())};
+            if (!ssl || (tickets_per_handshake >= 0 && SSL_set_num_tickets(ssl.get(), tickets_per_handshake) != 1)) {
+                evutil_closesocket(fd);
+                throw std::runtime_error("create TLS test connection");
+            }
             // CLOSE_ON_FREE also transfers SSL ownership on construction failure.
-            stream_.reset(bufferevent_openssl_socket_new(base_, fd, ssl, BUFFEREVENT_SSL_ACCEPTING, flags));
+            stream_.reset(bufferevent_openssl_socket_new(base_, fd, ssl.release(), BUFFEREVENT_SSL_ACCEPTING, flags));
         } else {
             stream_.reset(bufferevent_socket_new(base_, fd, flags));
         }
@@ -101,9 +106,11 @@ class loopback_peer {
         auto& self = *static_cast<loopback_peer*>(arg);
         if (what & (BEV_EVENT_ERROR | BEV_EVENT_EOF)) {
             self.transport_closed = true;
-            if (self.context_)
-                self.received_close_notify = (SSL_get_shutdown(bufferevent_openssl_get_ssl(bev)) &
-                                              SSL_RECEIVED_SHUTDOWN) != 0;
+            if (self.context_) {
+                auto* ssl = bufferevent_openssl_get_ssl(bev);
+                self.received_close_notify = (SSL_get_shutdown(ssl) & SSL_RECEIVED_SHUTDOWN) != 0;
+                if (self.received_close_notify) SSL_shutdown(ssl);
+            }
         }
     }
 
@@ -130,12 +137,14 @@ class loopback_peer {
 
             if (context_) {
                 auto* ssl = bufferevent_openssl_get_ssl(stream_.get());
+                resumed = SSL_session_reused(ssl) != 0;
                 const auto* name = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
                 sni = name ? name : "";
                 auto* cert = SSL_get0_peer_certificate(ssl);
-                if (cert)
-                    client_authenticated = SSL_get_verify_result(ssl) == X509_V_OK &&
-                        X509_cmp(cert, certs_.client.cert.get()) == 0;
+                if (cert && SSL_get_verify_result(ssl) == X509_V_OK) {
+                    client_serial = ASN1_INTEGER_get(X509_get0_serialNumber(cert));
+                    client_authenticated = X509_cmp(cert, certs_.client.cert.get()) == 0;
+                }
             }
             if (reply_ == response::stay_in_http) return;
 
@@ -191,7 +200,9 @@ class loopback_peer {
 
 public:
     int connections{}, requests{}, texts{}, closes{};
-    bool client_authenticated{}, transport_closed{}, received_close_notify{};
+    bool client_authenticated{}, transport_closed{}, received_close_notify{}, resumed{}, decline_ticket{};
+    int offered_tickets{}, tickets_per_handshake{-1};
+    long client_serial{};
     std::uint16_t port{};
     std::string first_line, host_header, sni, received, failure;
 
@@ -222,9 +233,37 @@ public:
                 "get loopback port");
         port = ntohs(bound.sin_port);
     }
-    ~loopback_peer() {
-        if (stream_) bufferevent_setcb(stream_.get(), nullptr, nullptr, nullptr, nullptr);
+    void test_tickets(int version) {
+        const unsigned char id[] = "ws-loopback";
+        require(SSL_CTX_set_min_proto_version(context_.get(), version) == 1 &&
+                SSL_CTX_set_max_proto_version(context_.get(), version) == 1 &&
+                SSL_CTX_set_session_id_context(context_.get(), id, sizeof(id) - 1) == 1,
+                "pin fixture TLS version and session id context");
+        auto decrypt = [](SSL*, SSL_SESSION*, const unsigned char*, std::size_t,
+                          SSL_TICKET_STATUS status, void* arg) noexcept -> SSL_TICKET_RETURN {
+            auto& peer = *static_cast<loopback_peer*>(arg);
+            switch (status) {
+            case SSL_TICKET_SUCCESS:
+            case SSL_TICKET_SUCCESS_RENEW:
+                ++peer.offered_tickets;
+                if (peer.decline_ticket) return SSL_TICKET_RETURN_IGNORE_RENEW;
+                return status == SSL_TICKET_SUCCESS ? SSL_TICKET_RETURN_USE : SSL_TICKET_RETURN_USE_RENEW;
+            case SSL_TICKET_NONE: return SSL_TICKET_RETURN_IGNORE;
+            case SSL_TICKET_EMPTY:
+            case SSL_TICKET_NO_DECRYPT: return SSL_TICKET_RETURN_IGNORE_RENEW;
+            default: return SSL_TICKET_RETURN_ABORT;
+            }
+        };
+        require(SSL_CTX_set_session_ticket_cb(context_.get(), nullptr, decrypt, this) == 1,
+                "install test server ticket observer");
     }
+
+    // Keep the listener, ticket keys and server session cache across connections.
+    void disconnect() {
+        if (stream_) bufferevent_setcb(stream_.get(), nullptr, nullptr, nullptr, nullptr);
+        stream_.reset();
+    }
+    ~loopback_peer() { disconnect(); }
 };
 
 } // namespace ws_test

@@ -50,6 +50,21 @@ int main() {
         CHECK(closures == 2 && result.cause == ws::close_cause::transport);
         CHECK(result.events == (BEV_EVENT_TIMEOUT | BEV_EVENT_READING));
     }
+    {
+        ws::evwslay client{*pair[0], [](auto, auto) {},
+            [&](const ws::close_info& info) noexcept { ++closures; result = info; }};
+        CHECK(client.close() == 0);
+        event_base_loop(base, EVLOOP_NONBLOCK);
+        // libevent can report an error with a final WS Close still buffered.
+        const unsigned char ack[]{0x88, 2, 0x03, 0xe8};
+        auto* input = bufferevent_get_input(pair[0]);
+        CHECK(evbuffer_unfreeze(input, 0) == 0);
+        CHECK(evbuffer_add(input, ack, sizeof(ack)) == 0);
+        CHECK(evbuffer_freeze(input, 0) == 0);
+        client.transport_event(BEV_EVENT_ERROR | BEV_EVENT_READING);
+        CHECK(closures == 3 && result.received_code == 1000);
+        CHECK(result.events == (BEV_EVENT_ERROR | BEV_EVENT_READING));
+    }
     bufferevent_free(pair[0]);
     bufferevent_free(pair[1]);
     event_base_free(base);
