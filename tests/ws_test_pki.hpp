@@ -66,9 +66,10 @@ inline identity issue(const char* name, long serial, const identity* issuer,
             X509_gmtime_adj(X509_getm_notBefore(cert), -300) &&
             X509_gmtime_adj(X509_getm_notAfter(cert), 86400) &&
             X509_set_pubkey(cert, key) == 1, "initialize test certificate");
-    auto* subject = X509_get_subject_name(cert);
-    require(X509_NAME_add_entry_by_txt(subject, "CN", MBSTRING_ASC,
-            reinterpret_cast<const unsigned char*>(name), -1, -1, 0) == 1, "test certificate name");
+    handle<X509_NAME, X509_NAME_free> subject{X509_NAME_new()};
+    require(subject && X509_NAME_add_entry_by_txt(subject.get(), "CN", MBSTRING_ASC,
+            reinterpret_cast<const unsigned char*>(name), -1, -1, 0) == 1 &&
+            X509_set_subject_name(cert, subject.get()) == 1, "test certificate name");
     const auto& signer = issuer ? *issuer : id;
     require(X509_set_issuer_name(cert, X509_get_subject_name(signer.cert.get())) == 1, "test issuer");
 
